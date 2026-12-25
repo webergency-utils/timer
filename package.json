@@ -1,6 +1,6 @@
 {
   "name": "@webergency-utils/timer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "sideEffects": false,
   "description": "An efficient and robust task scheduling and cron timer library for Node.js supporting custom timezones and retries.",
@@ -27,6 +27,9 @@
   "files": [
     "dist/**/*"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
@@ -48,7 +51,7 @@
   },
   "homepage": "https://github.com/webergency-utils/timer#readme",
   "dependencies": {
-    "@webergency-utils/heap": "^1.1.0"
+    "@webergency-utils/heap": "^1.2.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

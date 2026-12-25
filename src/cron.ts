@@ -7,8 +7,8 @@ const DAY_MAP: Record<string, string> =
     {
         sun : '0', mon : '1', tue : '2', wed : '3', thu : '4', fri : '5', sat : '6'
     };
-const MONTH_RE = /jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec/g;
-const DAY_RE = /sun|mon|tue|wed|thu|fri|sat/g;
+const MONTH_RE = /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/g;
+const DAY_RE = /\b(?:sun|mon|tue|wed|thu|fri|sat)(?=\b|l\b)/g;
 const ALPHA_RE = /[a-zA-Z]/;
 const SPECIAL_DOM_RE = /[lw]/i;
 const SPECIAL_DOW_RE = /[l#]/i;
@@ -19,13 +19,14 @@ const INT_RE = /^-?\d+$/;
 
 type ParsedCron =
     {
-        nextMinute      : Int8Array
-        nextHour        : Int8Array
-        nextMonth       : Int8Array
-        isDOMRestricted : boolean
-        isDOWRestricted : boolean
-        isDOMMatch      : ( date: Date ) => boolean
-        isDOWMatch      : ( date: Date ) => boolean
+        nextMinute       : Int8Array
+        nextHour         : Int8Array
+        nextMonth        : Int8Array
+        isHourRestricted : boolean
+        isDOMRestricted  : boolean
+        isDOWRestricted  : boolean
+        isDOMMatch       : ( year: number, month: number, day: number ) => boolean
+        isDOWMatch       : ( year: number, month: number, day: number, dow: number ) => boolean
     };
 
 type TZParts =
@@ -146,30 +147,47 @@ function getTZOffset( date: Date, timeZone: string ): number
 function createTZDate( year: number, month: number, day: number, hour: number, minute: number, timeZone: string ): Date
 {
     const utcMs = Date.UTC( year, month - 1, day, hour, minute );
-    const utcEstimate = new Date( utcMs );
-    const offset = getTZOffset( utcEstimate, timeZone );
+    const off1 = getTZOffset( new Date( utcMs ), timeZone );
+    const t1 = utcMs + off1;
+    const off2 = getTZOffset( new Date( t1 ), timeZone );
+    let resultMs: number;
+    let resultOff: number;
 
-    if( offset === 0 )
+    if( off2 === off1 )
     {
-        return utcEstimate;
+        resultMs = t1;
+        resultOff = off1;
+    }
+    else
+    {
+        const t2 = utcMs + off2;
+        const off3 = getTZOffset( new Date( t2 ), timeZone );
+
+        if( off3 === off2 )
+        {
+            resultMs = t2;
+            resultOff = off2;
+        }
+        else
+        {
+            resultMs = Math.max( t1, t2 );
+            resultOff = Math.min( off1, off2 );
+        }
     }
 
-    const result = new Date( utcMs + offset );
-    const actualOffset = getTZOffset( result, timeZone );
+    const earlierOff = getTZOffset( new Date( resultMs - 3600000 ), timeZone );
 
-    if( actualOffset !== offset )
+    if( earlierOff < resultOff )
     {
-        return new Date( utcMs + actualOffset );
+        const tEarly = utcMs + earlierOff;
+
+        if( getTZOffset( new Date( tEarly ), timeZone ) === earlierOff )
+        {
+            return new Date( tEarly );
+        }
     }
 
-    return result;
-}
-
-function stepTZDate( prev: Date, year: number, month: number, day: number, hour: number, minute: number, timeZone: string, fallbackMs: number ): Date
-{
-    const next = createTZDate( year, month, day, hour, minute, timeZone );
-
-    return next.getTime() > prev.getTime() ? next : new Date(( Math.floor( prev.getTime() / 60000 ) * 60000 ) + fallbackMs );
+    return new Date( resultMs );
 }
 
 function normalizeMonthField( part: string ): string
@@ -189,7 +207,7 @@ function normalizeDOWField( part: string ): string
         return part;
     }
 
-    return part.toLowerCase().replace( /-sun\b/g, '-7' ).replace( DAY_RE, d => DAY_MAP[ d ]);
+    return part.toLowerCase().replace( /(?<!\bsun)-sun\b/g, '-7' ).replace( DAY_RE, d => DAY_MAP[ d ]);
 }
 
 function parseCronField( field: string, min: number, max: number ): Set<number>
@@ -300,53 +318,54 @@ function parseCronField( field: string, min: number, max: number ): Set<number>
 
 function getNearestWeekday( year: number, month: number, targetDay: number ): number
 {
-    const totalDays = new Date( year, month + 1, 0 ).getDate();
-    const day = Math.min( targetDay, totalDays );
-    const d = new Date( year, month, day );
-    const dayOfWeek = d.getDay();
+    const totalDays = new Date( Date.UTC( year, month, 0 )).getUTCDate();
+
+    if( targetDay > totalDays ){ return -1 }
+
+    const dayOfWeek = new Date( Date.UTC( year, month - 1, targetDay )).getUTCDay();
 
     if( dayOfWeek === 6 )
     {
-        if( day === 1 ){ return 3 }
+        if( targetDay === 1 ){ return 3 }
 
-        return day - 1;
+        return targetDay - 1;
     }
     else if( dayOfWeek === 0 )
     {
-        if( day === totalDays ){ return day - 2 }
+        if( targetDay === totalDays ){ return targetDay - 2 }
 
-        return day + 1;
+        return targetDay + 1;
     }
 
-    return day;
+    return targetDay;
 }
 
-function parseDOMItem( item: string ): ( date: Date ) => boolean
+function parseDOMItem( item: string ): ( year: number, month: number, day: number ) => boolean
 {
     const lower = item.toLowerCase();
 
     if( lower === 'l' )
     {
-        return ( date ) =>
+        return ( year, month, day ) =>
         {
-            const lastDay = new Date( date.getFullYear(), date.getMonth() + 1, 0 ).getDate();
+            const lastDay = new Date( Date.UTC( year, month, 0 )).getUTCDate();
 
-            return date.getDate() === lastDay;
+            return day === lastDay;
         };
     }
 
     if( lower === 'lw' || lower === 'l-w' )
     {
-        return ( date ) =>
+        return ( year, month, day ) =>
         {
-            const lastDayDate = new Date( date.getFullYear(), date.getMonth() + 1, 0 );
-            let target = lastDayDate.getDate();
-            const dayOfWeek = lastDayDate.getDay();
+            const lastDayDate = new Date( Date.UTC( year, month, 0 ));
+            let target = lastDayDate.getUTCDate();
+            const dayOfWeek = lastDayDate.getUTCDay();
 
             if( dayOfWeek === 6 ){ target -= 1 }
             else if( dayOfWeek === 0 ){ target -= 2 }
 
-            return date.getDate() === target;
+            return day === target;
         };
     }
 
@@ -359,9 +378,9 @@ function parseDOMItem( item: string ): ( date: Date ) => boolean
             throw new Error( 'Invalid nearest weekday value.' );
         }
 
-        return ( date ) =>
+        return ( year, month, day ) =>
         {
-            return date.getDate() === getNearestWeekday( date.getFullYear(), date.getMonth(), targetDay );
+            return day === getNearestWeekday( year, month, targetDay );
         };
     }
 
@@ -373,10 +392,10 @@ function parseDOMItem( item: string ): ( date: Date ) => boolean
         mask |= ( 1 << val );
     }
 
-    return ( date ) => ( mask & ( 1 << date.getDate())) !== 0;
+    return ( _year, _month, day ) => ( mask & ( 1 << day )) !== 0;
 }
 
-function parseDOWItem( item: string ): ( date: Date ) => boolean
+function parseDOWItem( item: string ): ( year: number, month: number, day: number, dow: number ) => boolean
 {
     const lower = item.toLowerCase();
 
@@ -391,13 +410,13 @@ function parseDOWItem( item: string ): ( date: Date ) => boolean
 
         const targetDay = dayVal === 7 ? 0 : dayVal;
 
-        return ( date ) =>
+        return ( year, month, day, dow ) =>
         {
-            if( date.getDay() !== targetDay ){ return false }
+            if( dow !== targetDay ){ return false }
 
-            const totalDays = new Date( date.getFullYear(), date.getMonth() + 1, 0 ).getDate();
+            const totalDays = new Date( Date.UTC( year, month, 0 )).getUTCDate();
 
-            return date.getDate() + 7 > totalDays;
+            return day + 7 > totalDays;
         };
     }
 
@@ -414,11 +433,11 @@ function parseDOWItem( item: string ): ( date: Date ) => boolean
 
         const targetDay = dayVal === 7 ? 0 : dayVal;
 
-        return ( date ) =>
+        return ( _year, _month, day, dow ) =>
         {
-            if( date.getDay() !== targetDay ){ return false }
+            if( dow !== targetDay ){ return false }
 
-            const occurrence = Math.floor(( date.getDate() - 1 ) / 7 ) + 1;
+            const occurrence = Math.floor(( day - 1 ) / 7 ) + 1;
 
             return occurrence === targetOccurrence;
         };
@@ -432,12 +451,12 @@ function parseDOWItem( item: string ): ( date: Date ) => boolean
         mask |= ( 1 << ( val === 7 ? 0 : val ));
     }
 
-    return ( date ) => ( mask & ( 1 << date.getDay())) !== 0;
+    return ( _year, _month, _day, dow ) => ( mask & ( 1 << dow )) !== 0;
 }
 
 export function getNextCronDate( cron: string, fromDate: Date = new Date(), timeZone?: string ): Date
 {
-    if( timeZone )
+    if( timeZone !== undefined )
     {
         validateTimeZone( timeZone );
     }
@@ -466,14 +485,15 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
             const nextHour = buildNextLookup( hours, 24, 0 );
             const nextMonth = buildNextLookup( months, 13, 1 );
 
+            const isHourRestricted = fields[ 1 ] !== '*' && fields[ 1 ] !== '?';
             const domField = fields[ 2 ];
             const isDOMRestricted = domField !== '*' && domField !== '?';
-            let isDOMMatch: ( date: Date ) => boolean;
+            let isDOMMatch: ( year: number, month: number, day: number ) => boolean;
 
             if( SPECIAL_DOM_RE.test( domField ))
             {
                 const domMatchers = domField.split( ',' ).map( parseDOMItem );
-                isDOMMatch = ( date: Date ) => domMatchers.some( m => m( date ));
+                isDOMMatch = ( year, month, day ) => domMatchers.some( m => m( year, month, day ));
             }
             else
             {
@@ -482,12 +502,12 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
 
             const normalizedDOW = normalizeDOWField( fields[ 4 ]);
             const isDOWRestricted = fields[ 4 ] !== '*' && fields[ 4 ] !== '?';
-            let isDOWMatch: ( date: Date ) => boolean;
+            let isDOWMatch: ( year: number, month: number, day: number, dow: number ) => boolean;
 
             if( SPECIAL_DOW_RE.test( normalizedDOW ))
             {
                 const dowMatchers = normalizedDOW.split( ',' ).map( parseDOWItem );
-                isDOWMatch = ( date: Date ) => dowMatchers.some( m => m( date ));
+                isDOWMatch = ( year, month, day, dow ) => dowMatchers.some( m => m( year, month, day, dow ));
             }
             else
             {
@@ -499,14 +519,14 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
                 cronCache.delete( cronCache.keys().next().value! );
             }
 
-            parsed = { nextMinute, nextHour, nextMonth, isDOMRestricted, isDOWRestricted, isDOMMatch, isDOWMatch };
+            parsed = { nextMinute, nextHour, nextMonth, isHourRestricted, isDOMRestricted, isDOWRestricted, isDOMMatch, isDOWMatch };
             cronCache.set( cacheKey, parsed );
         }
     }
 
-    const { nextMinute, nextHour, nextMonth, isDOMRestricted, isDOWRestricted, isDOMMatch, isDOWMatch } = parsed;
+    const { nextMinute, nextHour, nextMonth, isHourRestricted, isDOMRestricted, isDOWRestricted, isDOMMatch, isDOWMatch } = parsed;
 
-    if( timeZone )
+    if( timeZone !== undefined )
     {
         let current = new Date(( Math.floor( fromDate.getTime() / 60000 ) + 1 ) * 60000 );
         const limit = new Date( current.getTime());
@@ -529,18 +549,18 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
 
             if( isDOMRestricted || isDOWRestricted )
             {
-                const localEquivalent = new Date( info.year, info.month - 1, info.day, info.hour, info.minute );
+                const dow = new Date( Date.UTC( info.year, info.month - 1, info.day )).getUTCDay();
 
                 if( isDOMRestricted && isDOWRestricted )
                 {
-                    if( !isDOMMatch( localEquivalent ) && !isDOWMatch( localEquivalent ))
+                    if( !isDOMMatch( info.year, info.month, info.day ) && !isDOWMatch( info.year, info.month, info.day, dow ))
                     {
                         current = createTZDate( info.year, info.month, info.day + 1, 0, 0, timeZone );
 
                         continue;
                     }
                 }
-                else if(( isDOMRestricted && !isDOMMatch( localEquivalent )) || ( isDOWRestricted && !isDOWMatch( localEquivalent )))
+                else if(( isDOMRestricted && !isDOMMatch( info.year, info.month, info.day )) || ( isDOWRestricted && !isDOWMatch( info.year, info.month, info.day, dow )))
                 {
                     current = createTZDate( info.year, info.month, info.day + 1, 0, 0, timeZone );
 
@@ -554,7 +574,7 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
             {
                 current = nextH === -1
                     ? createTZDate( info.year, info.month, info.day + 1, 0, 0, timeZone )
-                    : stepTZDate( current, info.year, info.month, info.day, nextH, 0, timeZone, ( 60 - info.minute ) * 60000 );
+                    : createTZDate( info.year, info.month, info.day, nextH, 0, timeZone );
 
                 continue;
             }
@@ -565,6 +585,16 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
             {
                 const delta = nextMin === -1 ? ( 60 - info.minute ) : ( nextMin - info.minute );
                 current = new Date( current.getTime() + ( delta * 60000 ));
+
+                if( nextMin === -1 && isHourRestricted )
+                {
+                    const after = getTZParts( current, timeZone );
+
+                    if( after.hour === info.hour )
+                    {
+                        current = new Date( current.getTime() + (( 60 - after.minute ) * 60000 ));
+                    }
+                }
 
                 continue;
             }
@@ -602,7 +632,7 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
 
             if( isDOMRestricted && isDOWRestricted )
             {
-                if( !isDOMMatch( current ) && !isDOWMatch( current ))
+                if( !isDOMMatch( current.getFullYear(), month, current.getDate()) && !isDOWMatch( current.getFullYear(), month, current.getDate(), current.getDay()))
                 {
                     current.setDate( current.getDate() + 1 );
                     current.setHours( 0, 0, 0, 0 );
@@ -610,7 +640,7 @@ export function getNextCronDate( cron: string, fromDate: Date = new Date(), time
                     continue;
                 }
             }
-            else if(( isDOMRestricted && !isDOMMatch( current )) || ( isDOWRestricted && !isDOWMatch( current )))
+            else if(( isDOMRestricted && !isDOMMatch( current.getFullYear(), month, current.getDate())) || ( isDOWRestricted && !isDOWMatch( current.getFullYear(), month, current.getDate(), current.getDay())))
             {
                 current.setDate( current.getDate() + 1 );
                 current.setHours( 0, 0, 0, 0 );

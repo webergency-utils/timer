@@ -13,7 +13,6 @@ describe( 'Timer tests without fake timers (real environment)', () =>
 
         const cb = vi.fn();
         // Passing a standard Date object without options.offset
-        // This will trigger `time.constructor === Date` check inside normalize()
         timer.set( 'realDateTask', new Date( Date.now() + 10000 ), cb );
 
         expect( timer.has( 'realDateTask' )).toBe( true );

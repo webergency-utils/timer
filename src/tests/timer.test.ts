@@ -36,6 +36,8 @@ describe( 'Timer tests', () =>
 
     afterEach(() =>
     {
+        Timer.resume();
+        vi.useRealTimers();
         vi.restoreAllMocks();
     });
 
@@ -117,7 +119,7 @@ describe( 'Timer tests', () =>
 
         vi.advanceTimersByTime( 500 );
 
-        expect( callback ).toHaveBeenCalledWith({ id : 'task1', data : testData });
+        expect( callback ).toHaveBeenCalledWith({ id : 'task1', data : testData, attempt : 0 });
     });
 
     test( 'should apply offset and expires correctly', () =>
@@ -1881,6 +1883,554 @@ describe( 'Timer tests', () =>
             expect( timer.has( 'cronRetryErrTask' )).toBe( false );
 
             shouldMockRescheduleError = false;
+            timer.destroy();
+        });
+
+        test( 'should handle midnight DST spring-forward transitions without hanging', () =>
+        {
+            // America/Havana springs forward at 00:00 on 2026-03-08 (05:00Z -> 01:00 CDT)
+            const havana = getNextCronDate( '0 12 * * *', new Date( '2026-03-08T04:30:00Z' ), 'America/Havana' );
+            expect( havana.toISOString()).toBe( '2026-03-08T16:00:00.000Z' );
+
+            // America/Santiago springs forward at 00:00 on 2026-09-06 (04:00Z -> 01:00 CLST)
+            const santiago = getNextCronDate( '0 12 * * *', new Date( '2026-09-06T03:30:00Z' ), 'America/Santiago' );
+            expect( santiago.toISOString()).toBe( '2026-09-06T15:00:00.000Z' );
+
+            // Atlantic/Azores springs forward at 00:00 on 2026-03-29 (01:00Z -> 01:00 AZOST)
+            const azores = getNextCronDate( '0 12 * * *', new Date( '2026-03-29T00:30:00Z' ), 'Atlantic/Azores' );
+            expect( azores.toISOString()).toBe( '2026-03-29T12:00:00.000Z' );
+
+            // Cron targeting the skipped 00:00 midnight hour in Havana advances to next day
+            const havanaMidnight = getNextCronDate( '0 0 * * *', new Date( '2026-03-08T04:30:00Z' ), 'America/Havana' );
+            expect( havanaMidnight.toISOString()).toBe( '2026-03-09T04:00:00.000Z' );
+        });
+
+        test( 'should handle DST fall-back transitions consistently across UTC+ and UTC- timezones', () =>
+        {
+            // Europe/Prague fall-back on 2026-10-25: 02:00 CEST (00:00Z) then 02:00 CET (01:00Z)
+            const pragueFirst = getNextCronDate( '0 2 * * *', new Date( '2026-10-24T22:30:00Z' ), 'Europe/Prague' );
+            expect( pragueFirst.toISOString()).toBe( '2026-10-25T00:00:00.000Z' );
+
+            const pragueNext = getNextCronDate( '0 2 * * *', pragueFirst, 'Europe/Prague' );
+            expect( pragueNext.toISOString()).toBe( '2026-10-26T01:00:00.000Z' );
+
+            // Europe/London fall-back on 2026-10-25: 01:00 BST (00:00Z) then 01:00 GMT (01:00Z)
+            const londonFirst = getNextCronDate( '0 1 * * *', new Date( '2026-10-24T23:30:00Z' ), 'Europe/London' );
+            expect( londonFirst.toISOString()).toBe( '2026-10-25T00:00:00.000Z' );
+
+            const londonNext = getNextCronDate( '0 1 * * *', londonFirst, 'Europe/London' );
+            expect( londonNext.toISOString()).toBe( '2026-10-26T01:00:00.000Z' );
+
+            // America/New_York fall-back on 2026-11-01: 01:00 EDT (05:00Z) then 01:00 EST (06:00Z)
+            const nyFirst = getNextCronDate( '0 1 * * *', new Date( '2026-11-01T04:30:00Z' ), 'America/New_York' );
+            expect( nyFirst.toISOString()).toBe( '2026-11-01T05:00:00.000Z' );
+
+            const nyNext = getNextCronDate( '0 1 * * *', nyFirst, 'America/New_York' );
+            expect( nyNext.toISOString()).toBe( '2026-11-02T06:00:00.000Z' );
+
+            // Mid-hour restricted cron starting late inside first occurrence skips the repeated hour
+            const nyMid = getNextCronDate( '30 1 * * *', new Date( '2026-11-01T05:45:00Z' ), 'America/New_York' );
+            expect( nyMid.toISOString()).toBe( '2026-11-02T06:30:00.000Z' );
+
+            // Australia/Lord_Howe 30-min fall-back on 2026-04-05 (02:00+11 -> 01:30+10:30)
+            const lh45First = getNextCronDate( '45 1 * * *', new Date( '2026-04-04T14:00:00Z' ), 'Australia/Lord_Howe' );
+            expect( lh45First.toISOString()).toBe( '2026-04-04T14:45:00.000Z' );
+
+            const lh45Next = getNextCronDate( '45 1 * * *', lh45First, 'Australia/Lord_Howe' );
+            expect( lh45Next.toISOString()).toBe( '2026-04-05T15:15:00.000Z' );
+
+            // 02:00 on Lord Howe fall-back day hits the non-ambiguous earlierOff check
+            const lh2am = getNextCronDate( '0 2 * * *', new Date( '2026-04-04T14:00:00Z' ), 'Australia/Lord_Howe' );
+            expect( lh2am.toISOString()).toBe( '2026-04-04T15:30:00.000Z' );
+
+            // America/Havana fall-back at midnight 2026-11-01 (00:00 CDT 04:00Z -> 00:00 CST 05:00Z)
+            const havanaFall = getNextCronDate( '0 0 * * *', new Date( '2026-11-01T04:00:00Z' ), 'America/Havana' );
+            expect( havanaFall.toISOString()).toBe( '2026-11-02T05:00:00.000Z' );
+        });
+
+        test( 'should enforce word boundaries on month/DOW names and treat sun-sun as Sunday only', () =>
+        {
+            const base = new Date( '2026-06-01T00:00:00Z' ); // Monday
+
+            expect(() => getNextCronDate( '0 12 * janfeb *', base, 'UTC' )).toThrow();
+            expect(() => getNextCronDate( '0 12 * jan1 *', base, 'UTC' )).toThrow();
+            expect(() => getNextCronDate( '0 12 * * sunmon', base, 'UTC' )).toThrow();
+            expect(() => getNextCronDate( '0 12 * * sun5', base, 'UTC' )).toThrow();
+
+            // sun-sun must match Sunday (June 7), NOT Monday (June 1)
+            const sunSun = getNextCronDate( '0 12 * * sun-sun', base, 'UTC' );
+            expect( sunSun.getUTCDay()).toBe( 0 );
+            expect( sunSun.getUTCDate()).toBe( 7 );
+
+            // Named DOW with L and # qualifiers still work
+            const lastSun = getNextCronDate( '0 12 * * sunl', base, 'UTC' );
+            expect( lastSun.getUTCDay()).toBe( 0 );
+            expect( lastSun.getUTCDate()).toBe( 28 );
+
+            const thirdFri = getNextCronDate( '0 12 * * fri#3', base, 'UTC' );
+            expect( thirdFri.getUTCDay()).toBe( 5 );
+            expect( thirdFri.getUTCDate()).toBe( 19 );
+
+            const friSun = getNextCronDate( '0 12 * * fri-sun', base, 'UTC' );
+            expect( friSun.getUTCDay()).toBe( 5 );
+            expect( friSun.getUTCDate()).toBe( 5 );
+        });
+
+        test( 'should throw TypeError when callback is not a function', () =>
+        {
+            const timer = new Timer();
+
+            expect(() => timer.set( 'bad', 100, null as any )).toThrow( TypeError );
+            expect(() => timer.set( 'bad', 100, 'not-a-fn' as any )).toThrowError( 'Callback must be a function.' );
+
+            timer.destroy();
+        });
+
+        test( 'should not double-fire synchronous interval timer when delayed by an exact multiple of interval', () =>
+        {
+            vi.setSystemTime( 0 );
+
+            const timer = new Timer();
+            const cb = vi.fn();
+
+            timer.set( 'exactMultiple', 100, cb, { interval : 100 });
+
+            // Delay dispatch until Date.now() is exactly 200ms (startTime=100 + 1*interval=100)
+            const nowSpy = vi.spyOn( Date, 'now' ).mockReturnValue( 200 );
+            vi.runOnlyPendingTimers();
+            nowSpy.mockRestore();
+            vi.setSystemTime( 200 );
+
+            expect( cb ).toHaveBeenCalledTimes( 1 );
+            expect( timer.next( 'exactMultiple' )).toBe( 300 );
+
+            vi.advanceTimersByTime( 99 );
+            expect( cb ).toHaveBeenCalledTimes( 1 );
+
+            vi.advanceTimersByTime( 1 );
+            expect( cb ).toHaveBeenCalledTimes( 2 );
+
+            timer.destroy();
+        });
+
+        test( 'should reschedule in the future when a slow async retry finishes past nextRegularFiring', async () =>
+        {
+            vi.setSystemTime( 0 );
+            vi.spyOn( Math, 'random' ).mockReturnValue( 0.5 );
+
+            const timer = new Timer();
+            let rejectSecond: ( err: Error ) => void = () => {};
+            let callCount = 0;
+
+            const cb = vi.fn(() =>
+            {
+                callCount++;
+
+                if( callCount === 1 ){ return Promise.reject( new Error( 'fail 1' )) }
+
+                if( callCount === 2 )
+                {
+                    return new Promise<void>(( _r, rej ) => { rejectSecond = rej });
+                }
+
+                return Promise.resolve();
+            });
+
+            timer.set( 'slowRetry', 100, cb,
+                {
+                    interval : 100,
+                    retry    : { attempts : 3, delay : 30, backoff : 'constant' }
+                });
+
+            // 1. Initial run at 100ms fails -> nextRegularFiring = 200, retry scheduled at 130
+            vi.advanceTimersByTime( 100 );
+            await Promise.resolve();
+            await Promise.resolve();
+            expect( cb ).toHaveBeenCalledTimes( 1 );
+
+            // 2. Retry 1 runs at 130ms, takes 150ms (finishes at 280ms, past nextRegularFiring=200), and fails
+            vi.advanceTimersByTime( 30 );
+            expect( cb ).toHaveBeenCalledTimes( 2 );
+
+            vi.setSystemTime( 280 );
+            rejectSecond( new Error( 'fail 2' ));
+            await Promise.resolve();
+            await Promise.resolve();
+
+            // Must schedule in the future at endTime + interval = 380, NOT immediately at 200
+            expect( timer.next( 'slowRetry' )).toBe( 380 );
+
+            vi.advanceTimersByTime( 99 );
+            expect( cb ).toHaveBeenCalledTimes( 2 );
+
+            vi.advanceTimersByTime( 1 );
+            expect( cb ).toHaveBeenCalledTimes( 3 );
+
+            timer.destroy();
+        });
+
+        test( 'should invoke onError hook across retry, exhaustion, cap, expiry, postpone, and error-in-handler scenarios', async () =>
+        {
+            vi.setSystemTime( 2000000000000 );
+            vi.spyOn( Math, 'random' ).mockReturnValue( 0.5 );
+
+            const defaultOnError = vi.fn();
+            const taskOnError = vi.fn();
+            const timer = new Timer({ onError : defaultOnError });
+
+            // 1. Constructor default onError receives attempt and willRetry
+            const failErr = new Error( 'boom' );
+            const syncFail = vi.fn(() => { throw failErr });
+            timer.set( 't1', 100, syncFail, { retry : { attempts : 1, delay : 50, backoff : 'constant' } });
+
+            vi.advanceTimersByTime( 100 );
+            expect( defaultOnError ).toHaveBeenNthCalledWith( 1, failErr, { id : 't1', data : undefined, attempt : 0, willRetry : true });
+
+            vi.advanceTimersByTime( 50 );
+            expect( defaultOnError ).toHaveBeenNthCalledWith( 2, failErr, { id : 't1', data : undefined, attempt : 1, willRetry : false });
+            expect( timer.size ).toBe( 0 );
+
+            // 2. Per-task onError override & throwing inside onError doesn't break scheduler
+            const throwingOnError = vi.fn(() => { throw new Error( 'handler error' ) });
+            timer.set( 't2', 100, syncFail, { onError : throwingOnError });
+            vi.advanceTimersByTime( 100 );
+            expect( throwingOnError ).toHaveBeenCalledWith( failErr, { id : 't2', data : undefined, attempt : 0, willRetry : false });
+
+            // 3. Passing onError: null disables default handler
+            defaultOnError.mockClear();
+            timer.set( 't3', 100, syncFail, { onError : null });
+            vi.advanceTimersByTime( 100 );
+            expect( defaultOnError ).not.toHaveBeenCalled();
+
+            // 4. postpone() can update and clear onError
+            timer.set( 't4', 100, syncFail, { onError : defaultOnError });
+            timer.postpone( 't4', 200, { onError : taskOnError });
+            vi.advanceTimersByTime( 200 );
+            expect( taskOnError ).toHaveBeenCalledTimes( 1 );
+            expect( defaultOnError ).not.toHaveBeenCalled();
+
+            taskOnError.mockClear();
+            timer.set( 't5', 100, syncFail, { onError : taskOnError });
+            timer.postpone( 't5', 150, { onError : null });
+            vi.advanceTimersByTime( 150 );
+            expect( taskOnError ).not.toHaveBeenCalled();
+
+            // 5. Capped retry hitting expires calls onError with willRetry: false
+            const base = Date.now();
+            const capExpireErr = vi.fn();
+            timer.set( 'capExp', 100, syncFail,
+                {
+                    interval : 200,
+                    expires  : base + 250,
+                    retry    : { attempts : 3, delay : 500, backoff : 'constant' },
+                    onError  : capExpireErr
+                });
+            vi.advanceTimersByTime( 100 );
+            expect( capExpireErr ).toHaveBeenCalledWith( failErr, { id : 'capExp', data : undefined, attempt : 0, willRetry : false });
+            expect( timer.size ).toBe( 0 );
+
+            // 6. Capped retry NOT hitting expires calls onError with willRetry: false and keeps task
+            const capKeepErr = vi.fn();
+            timer.set( 'capKeep', 100, syncFail,
+                {
+                    interval : 200,
+                    retry    : { attempts : 3, delay : 500, backoff : 'constant' },
+                    onError  : capKeepErr
+                });
+            vi.advanceTimersByTime( 100 );
+            expect( capKeepErr ).toHaveBeenCalledWith( failErr, { id : 'capKeep', data : undefined, attempt : 0, willRetry : false });
+            expect( timer.has( 'capKeep' )).toBe( true );
+            timer.unset( 'capKeep' );
+
+            // 7. Retry exceeding expires calls onError with willRetry: false
+            const retryExpErr = vi.fn();
+            timer.set( 'retryExp', 100, syncFail,
+                {
+                    expires : Date.now() + 150,
+                    retry   : { attempts : 2, delay : 200, backoff : 'constant' },
+                    onError : retryExpErr
+                });
+            vi.advanceTimersByTime( 100 );
+            expect( retryExpErr ).toHaveBeenCalledWith( failErr, { id : 'retryExp', data : undefined, attempt : 0, willRetry : false });
+
+            // 8. Async rejection forwards error to onError
+            const asyncErr = new Error( 'async fail' );
+            const asyncOnError = vi.fn();
+            timer.set( 'asyncErrTask', 100, () => Promise.reject( asyncErr ), { onError : asyncOnError });
+            vi.advanceTimersByTime( 100 );
+            await Promise.resolve();
+            await Promise.resolve();
+            expect( asyncOnError ).toHaveBeenCalledWith( asyncErr, { id : 'asyncErrTask', data : undefined, attempt : 0, willRetry : false });
+
+            timer.destroy();
+        });
+
+        test( 'should support unref/ref option and methods, introspection getters, and dynamic global registry reuse', () =>
+        {
+            vi.setSystemTime( 0 );
+
+            const fakeHandle = { unref : vi.fn(), ref : vi.fn() };
+            const setTimeoutSpy = vi.spyOn( globalThis, 'setTimeout' ).mockImplementation(( _fn, _ms ) => fakeHandle as any );
+            vi.spyOn( globalThis, 'clearTimeout' ).mockImplementation(() => {});
+
+            const timer = new Timer( 'unref-test', { unref : true });
+
+            expect( timer.size ).toBe( 0 );
+            expect( timer.paused ).toBe( false );
+            expect( Timer.paused ).toBe( false );
+            expect( timer.next( 'missing' )).toBeUndefined();
+
+            // unref/ref before any active timeout return this safely
+            expect( timer.ref()).toBe( timer );
+            expect( timer.unref()).toBe( timer );
+
+            // Setting a task applies unref to the created timeout
+            timer.set( 't1', 500, () => {});
+            expect( fakeHandle.unref ).toHaveBeenCalledTimes( 1 );
+            expect( timer.size ).toBe( 1 );
+            expect( timer.next( 't1' )).toBe( 500 );
+
+            // Explicit ref() and unref() call the active handle methods
+            expect( timer.ref()).toBe( timer );
+            expect( fakeHandle.ref ).toHaveBeenCalledTimes( 1 );
+            expect( timer.unref()).toBe( timer );
+            expect( fakeHandle.unref ).toHaveBeenCalledTimes( 2 );
+
+            // Pause/resume state getters
+            timer.pause();
+            expect( timer.paused ).toBe( true );
+            timer.resume();
+            expect( timer.paused ).toBe( false );
+
+            Timer.pause();
+            expect( Timer.paused ).toBe( true );
+            Timer.resume();
+            expect( Timer.paused ).toBe( false );
+
+            // Dynamic global registry: reusing timer after destroy() still obeys Timer.pause/resume
+            timer.destroy();
+            expect( timer.size ).toBe( 0 );
+            setTimeoutSpy.mockClear();
+
+            timer.set( 't2', 120000, () => {});
+            expect( setTimeoutSpy ).toHaveBeenCalledTimes( 1 );
+
+            // Adding a later task > 60s out after Date.now() moves does NOT re-arm timeout
+            vi.setSystemTime( 5000 );
+            timer.set( 't3', 130000, () => {});
+            expect( setTimeoutSpy ).toHaveBeenCalledTimes( 1 );
+
+            // Adding an overdue task when already scheduled <= now does NOT re-arm timeout
+            timer.set( 'overdue1', -100, () => {});
+            const afterFirstOverdue = setTimeoutSpy.mock.calls.length;
+            timer.set( 'overdue2', -200, () => {});
+            expect( setTimeoutSpy ).toHaveBeenCalledTimes( afterFirstOverdue );
+
+            // Global pause still pauses the reused timer
+            Timer.pause();
+            expect( timer.size ).toBe( 4 );
+            Timer.resume();
+
+            timer.destroy();
+        });
+
+        test( 'should reject deadline > expires in set() and postpone()', () =>
+        {
+            const base = 2000000000000;
+            vi.setSystemTime( base );
+
+            const timer = new Timer();
+            const cb = vi.fn();
+
+            // New task whose deadline exceeds expires must not be scheduled
+            timer.set( 'pastExpNew', base + 50, cb, { expires : base + 10 });
+            expect( timer.has( 'pastExpNew' )).toBe( false );
+
+            // Existing task updated so deadline > expires must be removed
+            timer.set( 'pastExpExisting', base + 10, cb );
+            expect( timer.has( 'pastExpExisting' )).toBe( true );
+            timer.set( 'pastExpExisting', base + 50, cb, { expires : base + 10 });
+            expect( timer.has( 'pastExpExisting' )).toBe( false );
+
+            // postpone() moving deadline past expires must remove task and return false
+            timer.set( 'postponeExp', base + 20, cb, { expires : base + 50 });
+            expect( timer.postpone( 'postponeExp', base + 80 )).toBe( false );
+            expect( timer.has( 'postponeExp' )).toBe( false );
+
+            vi.advanceTimersByTime( 200 );
+            expect( cb ).not.toHaveBeenCalled();
+
+            timer.destroy();
+        });
+
+        test( 'should defer synchronous <= 0 re-entrant reschedules to the next tick', () =>
+        {
+            vi.setSystemTime( 0 );
+
+            const timer = new Timer();
+            const events: string[] = [];
+
+            timer.set( 'selfResched', 100, () =>
+            {
+                events.push( 'self-1' );
+                timer.set( 'selfResched', 0, () => { events.push( 'self-2' ) });
+                timer.set( 'dUnset', 0, () => { events.push( 'unset-should-not-run' ) });
+                timer.set( 'dPause', 0, () => { events.push( 'pause-should-not-run' ) });
+                timer.set( 'dPostpone', 0, () => { events.push( 'postponed' ) });
+                timer.set( 'dKeep', -50, () => { events.push( 'kept' ) });
+            });
+
+            // Sibling due task mutates deferred entries during the same dispatch pass
+            timer.set( 'sibling', 100, () =>
+            {
+                events.push( 'sibling' );
+                timer.unset( 'dUnset' );
+                timer.pause( 'dPause' );
+                timer.postpone( 'dPostpone', 50 );
+            });
+
+            vi.advanceTimersByTime( 100 );
+
+            // Only the initial two due tasks run in this tick
+            expect( events ).toEqual([ 'self-1', 'sibling' ]);
+
+            // Next tick runs deferred tasks ordered by deadline (kept at 50 before self-2 at 100), NOT unset/paused ones
+            vi.advanceTimersByTime( 1 );
+            expect( events ).toEqual([ 'self-1', 'sibling', 'kept', 'self-2' ]);
+
+            // Postponed task runs at +50ms
+            vi.advanceTimersByTime( 50 );
+            expect( events ).toEqual([ 'self-1', 'sibling', 'kept', 'self-2', 'postponed' ]);
+
+            timer.destroy();
+        });
+
+        test( 'should treat MAX_TIMEOUT_MS as a relative duration matching expires validation', () =>
+        {
+            const base = 2000000000000;
+            const oneYear = 365 * 24 * 60 * 60 * 1000;
+            vi.setSystemTime( base );
+
+            const timer = new Timer();
+            timer.set( 'year', oneYear, () => {});
+
+            expect( timer.next( 'year' )).toBe( base + oneYear );
+
+            timer.destroy();
+        });
+
+        test( 'should validate timezone strictly and allow timezone: null to reset to local time', () =>
+        {
+            vi.setSystemTime( new Date( '2026-06-20T00:00:00Z' ));
+
+            expect(() => getNextCronDate( '* * * * *', new Date(), '' )).toThrowError( 'Invalid timezone: ' );
+
+            const timer = new Timer({ timezone : 'America/New_York' });
+            const cb = vi.fn();
+
+            expect(() => timer.set( 'badTzNonCron', 1000, cb, { timezone : 'Invalid/Zone' })).toThrowError( 'Invalid timezone: Invalid/Zone' );
+            expect(() => timer.set( 'emptyTzCron', '* * * * *', cb, { timezone : '' })).toThrowError( 'Invalid timezone: ' );
+
+            // timezone: null overrides constructor default back to local timezone
+            timer.set( 'localTz', '0 12 * * *', cb, { timezone : null });
+            const expectedLocal = getNextCronDate( '0 12 * * *', new Date()).getTime();
+            expect( timer.next( 'localTz' )).toBe( expectedLocal );
+
+            // postpone() validates empty timezone, supports timezone: null, and ignores non-finite offset
+            expect(() => timer.postpone( 'localTz', 1000, { timezone : '' })).toThrowError( 'Invalid timezone: ' );
+            expect( timer.postpone( 'localTz', 1000, { timezone : null, offset : NaN })).toBe( true );
+
+            timer.destroy();
+        });
+
+        test( 'should apply options.offset to cron timers on initial scheduling and rescheduling', () =>
+        {
+            const timer = new Timer();
+            const negCb = vi.fn();
+            const posCb = vi.fn();
+
+            // Negative offset: 0 9 * * * with -5000ms fires at 08:59:55 UTC
+            vi.setSystemTime( new Date( '2026-06-20T08:59:00Z' ));
+            timer.set( 'negCron', '0 9 * * *', negCb, { offset : -5000, timezone : 'UTC' });
+            expect( new Date( timer.next( 'negCron' )! ).toISOString()).toBe( '2026-06-20T08:59:55.000Z' );
+
+            vi.advanceTimersByTime( 55000 );
+            expect( negCb ).toHaveBeenCalledTimes( 1 );
+            expect( new Date( timer.next( 'negCron' )! ).toISOString()).toBe( '2026-06-21T08:59:55.000Z' );
+
+            // Setting after 08:59:55 skips today's offset firing to tomorrow
+            vi.setSystemTime( new Date( '2026-06-20T08:59:57Z' ));
+            timer.set( 'negCronLate', '0 9 * * *', negCb, { offset : -5000, timezone : 'UTC' });
+            expect( new Date( timer.next( 'negCronLate' )! ).toISOString()).toBe( '2026-06-21T08:59:55.000Z' );
+
+            // Positive offset: * * * * * with +5000ms fires at :00:05 and reschedules to :01:05
+            vi.setSystemTime( new Date( '2026-06-20T12:00:00Z' ));
+            timer.set( 'posCron', '* * * * *', posCb, { offset : 5000, timezone : 'UTC' });
+            expect( new Date( timer.next( 'posCron' )! ).toISOString()).toBe( '2026-06-20T12:00:05.000Z' );
+
+            vi.advanceTimersByTime( 5000 );
+            expect( posCb ).toHaveBeenCalledTimes( 1 );
+            expect( new Date( timer.next( 'posCron' )! ).toISOString()).toBe( '2026-06-20T12:01:05.000Z' );
+
+            timer.destroy();
+        });
+
+        test( 'should apply strict Quartz semantics for nW when target day exceeds days in month', () =>
+        {
+            // 31W skips February (28 days) and fires March 31, 2026 (Tuesday)
+            const march = getNextCronDate( '0 12 31W * *', new Date( '2026-02-01T00:00:00Z' ), 'UTC' );
+            expect( march.toISOString()).toBe( '2026-03-31T12:00:00.000Z' );
+
+            // 31W skips April (30 days) and fires May 29, 2026 (Friday, since May 31 is Sunday)
+            const may = getNextCronDate( '0 12 31W * *', new Date( '2026-04-01T00:00:00Z' ), 'UTC' );
+            expect( may.toISOString()).toBe( '2026-05-29T12:00:00.000Z' );
+
+            // 29W in February skips non-leap years and fires leap day Feb 29, 2028 (Tuesday)
+            const leap = getNextCronDate( '0 12 29W 2 *', new Date( '2026-01-01T00:00:00Z' ), 'UTC' );
+            expect( leap.toISOString()).toBe( '2028-02-29T12:00:00.000Z' );
+
+            // 31W in February never matches
+            expect(() => getNextCronDate( '0 12 31W 2 *', new Date( '2026-01-01T00:00:00Z' ), 'UTC' )).toThrowError( 'No matching execution date found within 5 years.' );
+        });
+
+        test( 'should pass retry attempt count to TimerCallback and reset on next regular firing', () =>
+        {
+            vi.setSystemTime( 0 );
+            vi.spyOn( Math, 'random' ).mockReturnValue( 0.5 );
+
+            const timer = new Timer();
+            const attempts: number[] = [];
+
+            timer.set( 'attemptTask', 100, ({ attempt }) =>
+            {
+                attempts.push( attempt );
+
+                if( attempts.length <= 2 )
+                {
+                    throw new Error( 'transient' );
+                }
+            },
+            {
+                interval : 1000,
+                retry    : { attempts : 3, delay : 50, backoff : 'constant' }
+            });
+
+            // Initial run (attempt 0) fails -> retry 1 at 150
+            vi.advanceTimersByTime( 100 );
+            expect( attempts ).toEqual([ 0 ]);
+
+            // Retry 1 (attempt 1) fails -> retry 2 at 200
+            vi.advanceTimersByTime( 50 );
+            expect( attempts ).toEqual([ 0, 1 ]);
+
+            // Retry 2 (attempt 2) succeeds -> next regular firing at 200 + 1000 = 1200
+            vi.advanceTimersByTime( 50 );
+            expect( attempts ).toEqual([ 0, 1, 2 ]);
+
+            // Next regular firing resets attempt back to 0
+            vi.advanceTimersByTime( 1000 );
+            expect( attempts ).toEqual([ 0, 1, 2, 0 ]);
+
             timer.destroy();
         });
     });

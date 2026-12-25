@@ -38,7 +38,7 @@ Install the package via npm:
 npm install @webergency-utils/timer
 ```
 
-This package supports both ES Modules (ESM) and CommonJS (CJS) natively. No external peer dependencies or environment configurations are required.
+This package supports both ES Modules (ESM) and CommonJS (CJS) natively, including direct `require('@webergency-utils/timer')` as well as named `Timer` export. No external peer dependencies or environment configurations are required.
 
 ## Architecture & Internals
 
@@ -97,16 +97,21 @@ timer.set<Data = any>(
 | `options` | `TimerOptions` | `{}` | Optional configuration parameters. |
 
 ##### `TimerOptions` properties:
-*   `offset` (number): Optional offset in milliseconds applied to the deadline (e.g. `-1000` fires 1 second early).
-*   `expires` (Date | number): Absolute timestamp or Date when the task automatically expires and stops triggering.
+*   `offset` (number): Optional offset in milliseconds applied to the deadline (including cron schedules; e.g. `-1000` fires 1 second early).
+*   `expires` (Date | number): Absolute timestamp or Date when the task automatically expires and stops triggering. Tasks whose computed deadline exceeds `expires` are not scheduled (or are removed if updating/postponing).
 *   `data` (any): Custom user context data passed to the callback function.
 *   `interval` (number): Interval in milliseconds for repeating tasks (cannot be combined with cron schedules).
 *   `retry` (RetryOptions | null): Task-specific retry settings. Pass `null` to explicitly disable retries.
-*   `timezone` (string): Task-specific timezone for cron timers (e.g. `'Europe/Paris'`).
+*   `timezone` (string | null): Task-specific timezone for cron timers (e.g. `'Europe/Paris'`). Pass `null` to reset a constructor default timezone back to host-local time.
+*   `onError` (TimerErrorHandler | null): Task-specific error handler invoked when the callback throws synchronously or rejects asynchronously. Pass `null` to explicitly disable the constructor default handler.
+
+> Note: The cron `nW` qualifier follows strict Quartz semantics and skips months with fewer than `n` days (e.g. `31W` skips February and 30-day months).
 
 ##### Throws
+*   `TypeError` if `callback` is not a function.
 *   `Error` if a cron string deadline is provided alongside an `interval` option.
-*   `Error` if `expires` is a relative duration less than the safety limit.
+*   `Error` if `expires` is a relative duration less than or equal to the safety limit (`MAX_TIMEOUT_MS`, 365 days).
+*   `Error` if `timezone` is invalid (including `''`).
 
 ---
 
@@ -204,6 +209,39 @@ timer.ids(): string[]
 
 ---
 
+#### `size` / `paused`
+
+```typescript
+timer.size: number
+timer.paused: boolean
+```
+
+*   `size` returns the number of registered tasks in O(1).
+*   `paused` indicates whether this timer instance is paused.
+
+---
+
+#### `next()`
+
+Returns the next scheduled execution timestamp (ms) for a task ID, or `undefined` if not registered.
+
+```typescript
+timer.next( id: string ): number | undefined
+```
+
+---
+
+#### `unref()` / `ref()`
+
+Controls whether the active internal Node.js timeout keeps the event loop alive. Both methods return `this` for chaining.
+
+```typescript
+timer.unref(): this
+timer.ref(): this
+```
+
+---
+
 #### `id()`
 
 Utility method to generate a unique task ID string.
@@ -236,6 +274,16 @@ Timer.resume(): void
 
 ---
 
+#### `Timer.paused`
+
+```typescript
+Timer.paused: boolean
+```
+
+Indicates whether timers are globally paused.
+
+---
+
 #### `Timer.id()`
 
 Generates a unique ID string. Useful for generating IDs for task scheduling.
@@ -254,7 +302,22 @@ Timer.id( prefix?: string ): string
 type TimerConstructorOptions = {
     timezone? : string
     retry?    : RetryOptions
+    onError?  : TimerErrorHandler
+    unref?    : boolean
 }
+```
+
+#### `TimerErrorContext` & `TimerErrorHandler`
+
+```typescript
+type TimerErrorContext<Data = any> = {
+    id        : string
+    data      : Data
+    attempt   : number
+    willRetry : boolean
+}
+
+type TimerErrorHandler<Data = any> = ( error: unknown, context: TimerErrorContext<Data> ) => void
 ```
 
 #### `RetryOptions`
@@ -272,8 +335,9 @@ type RetryOptions = {
 ```typescript
 type TimerCallback<Data = any> = (
     context : {
-        id   : string
-        data : Data
+        id      : string
+        data    : Data
+        attempt : number
     }
 ) => any
 ```
